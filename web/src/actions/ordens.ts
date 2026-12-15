@@ -749,36 +749,49 @@ export async function cancelarOrdem(id: number, motivo: string) {
   const usuario = await requireUser()
   if (!motivo.trim()) return { success: false, error: 'Informe o motivo do cancelamento' }
 
-  const ordem = await prisma.ordem.findUnique({ where: { id } })
-  if (!ordem) return { success: false, error: 'Ordem não encontrada' }
-  if (['Finalizado', 'Entregue', 'Cancelado'].includes(ordem.status || '')) {
-    return { success: false, error: 'Esta ordem não pode mais ser cancelada' }
-  }
+  const resultado = await prisma.$transaction(async (tx) => {
+    // Bloqueia a ordem antes da leitura, sem comparar timestamps de precisões diferentes.
+    const bloqueadas = await tx.$queryRaw<{ id: number }[]>`SELECT id FROM public.ordens WHERE id = ${id} FOR UPDATE`
+    if (bloqueadas.length === 0) return { success: false, error: 'Ordem não encontrada' }
 
-  const historico = (ordem.historicoEtapas as Prisma.InputJsonObject[]) || []
-  historico.push({
-    etapa: ordem.etapaAtual || 'recebimento',
-    acao: 'cancelou',
-    motivo: motivo.trim(),
-    data: new Date().toISOString(),
-    por: usuario.email,
-  })
+    const ordem = await tx.ordem.findUnique({
+      where: { id },
+      select: { status: true, etapaAtual: true, historicoEtapas: true },
+    })
+    if (!ordem) return { success: false, error: 'Ordem não encontrada' }
+    if (STATUS_ENCERRADOS.includes(ordem.status || '')) {
+      return { success: false, error: 'Esta ordem não pode mais ser cancelada' }
+    }
 
-  await prisma.ordem.update({
-    where: { id, updatedAt: ordem.updatedAt },
-    data: {
-      status: 'Cancelado',
-      motivoCancelamento: motivo.trim(),
-      canceladoEm: new Date(),
-      canceladoPor: usuario.email,
-      historicoEtapas: historico,
-    },
+    const agora = new Date()
+    const historico = (ordem.historicoEtapas as Prisma.InputJsonObject[]) || []
+    historico.push({
+      etapa: ordem.etapaAtual || 'recebimento',
+      acao: 'cancelou',
+      motivo: motivo.trim(),
+      data: agora.toISOString(),
+      por: usuario.email,
+    })
+
+    await tx.ordem.update({
+      where: { id },
+      data: {
+        status: 'Cancelado',
+        motivoCancelamento: motivo.trim(),
+        canceladoEm: agora,
+        canceladoPor: usuario.email,
+        historicoEtapas: historico,
+      },
+    })
+
+    return { success: true }
   })
+  if (!resultado.success) return resultado
 
   revalidatePath('/ordens')
   revalidatePath('/producao')
   revalidatePath('/prioridades')
-  return { success: true }
+  return resultado
 }
 
 export async function getDadosNovaOrdem() {
